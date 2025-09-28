@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8"/>
+  <title>Wplace • OSM reproyección con escala por zoom</title>
+
+  <!-- Bootstrap 5 -->
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <style>
+    html, body, #app, #map { height: 100%; margin: 0; }
+    .leaflet-container { background: #e9ecef; }
+    .floating-panel {
+      position: absolute; top: 10px; left: 10px; z-index: 1000;
+      background: rgba(255,255,255,.95); padding: 10px; border-radius: 10px;
+      box-shadow: 0 6px 18px rgba(0,0,0,.15);
+      min-width: 340px;
+    }
+    .palette button {
+      width: 28px; height: 28px; border-radius: 6px; border: 1px solid #ccc; margin-right: 6px; margin-bottom: 6px;
+    }
+    .palette button.active { outline: 2px solid #000; }
+    .status { font-size: 12px; color: #6c757d; }
+  </style>
+</head>
+<body>
+<div id="app">
+  <div id="map"></div>
+
+  <div class="floating-panel">
+    <div class="d-flex align-items-center mb-2 flex-wrap">
+      <strong class="me-2">Board:</strong>
+      <span class="badge text-bg-secondary me-3">{{ boardId || '...' }}</span>
+      <button class="btn btn-sm btn-outline-primary me-2" @click="createBoard">+ Nuevo board</button>
+      <button class="btn btn-sm btn-outline-secondary" @click="reloadTiles">Recargar</button>
+    </div>
+
+    <div class="palette d-flex flex-wrap mb-2">
+      <button v-for="(c,idx) in palette" :key="idx"
+              :style="{background:c}"
+              :class="{active: colorIdx===idx}"
+              @click="colorIdx = idx"
+              :title="c"></button>
+    </div>
+
+    <div class="mb-2">
+      <label class="form-label mb-1">
+        Tamaño base en zoom {{ Z_STORE }}:
+        <strong>{{ pixelBaseSize }}px</strong> (escala al acercar)
+      </label>
+      <input type="range" min="4" max="16" v-model.number="pixelBaseSize" class="form-range" @input="redrawAllVisible"/>
+      <div class="text-muted small">Tope de tamaño en pantalla: {{ PIXEL_MAX }}px.</div>
+    </div>
+
+    <div class="status">
+      Color: <code>{{ palette[colorIdx] }}</code> • Zoom actual: <code>{{ currentZoom }}</code> • Base: <code>{{ Z_STORE }}</code>
+      <div class="mt-1">
+        Se <b>pinta</b> desde zoom <strong>{{ PAINT_ZOOM }}</strong> • Se <b>ve</b> desde <strong>{{ FETCH_ZOOM_MIN }}</strong>. (Max zoom: 18)
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Vue 2 -->
+<script src="https://cdn.jsdelivr.net/npm/vue@2/dist/vue.js"></script>
+<!-- Axios -->
+<script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
+<!-- Leaflet -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<!-- SockJS + STOMP -->
+<script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/stompjs@2.3.3/lib/stomp.min.js"></script>
+
+<script>
+/* --- Constantes --- */
+const TILE_SIZE      = 256;  // píxeles por tile
+const Z_STORE        = 16;   // zoom canónico donde se guardan/leen los píxeles
+const PAINT_ZOOM     = 16;   // se pinta desde aquí
+const FETCH_ZOOM_MIN = 13;   // se muestra desde aquí
+const PIXEL_MAX      = 64;   // ⬅️ tope de tamaño visual (subido para que se note)
+
+/* --- Utilidades OSM XYZ --- */
+const TileMath = {
+  lon2tileX(lon, z){ return Math.floor((lon + 180) / 360 * Math.pow(2, z)); },
+  lat2tileY(lat, z){
+    const r = lat * Math.PI / 180;
+    return Math.floor((1 - Math.log(Math.tan(r) + 1/Math.cos(r)) / Math.PI) / 2 * Math.pow(2, z));
+  },
+  lon2xInTile(lon, z){
+    const x = (lon + 180) / 360 * Math.pow(2, z);
+    return Math.floor((x - Math.floor(x)) * TILE_SIZE);
+  },
+  lat2yInTile(lat, z){
+    const r = lat * Math.PI / 180;
+    const y = (1 - Math.log(Math.tan(r) + 1/Math.cos(r)) / Math.PI) / 2 * Math.pow(2, z);
+    return Math.floor((y - Math.floor(y)) * TILE_SIZE);
+  }
+};
+
+new Vue({
+  el: '#app',
+  data: {
+    map: null,
+    osmLayer: null,
+    paintLayer: null,        // GridLayer Canvas (destino: zoom actual)
+    boardId: null,
+    palette: [
+      "#000000","#FFFFFF","#FF0000","#00FF00","#0000FF","#FFFF00","#FF00FF","#00FFFF",
+      "#FFA500","#800080","#00FF7F","#008080","#FFC0CB","#8B4513","#808080","#D3D3D3",
+      "#000080","#808000","#800000","#FFD700","#C0C0C0","#4B0082","#7FFFD4","#FF1493"
+    ],
+    colorIdx: 1,
+
+    pixelBaseSize: 12,       // tamaño en Z_STORE (16). Escala con z al acercar.
+    PIXEL_MAX,
+
+    stompClient: null,
+
+    // Cache fuente (siempre Z_STORE)
+    // key fuente: `Z_STORE/xs/ys` -> [{px,py,colorIdx}]
+    srcTileCache: new Map(),
+    // Contextos destino (canvas del zoom actual)
+    // key destino: `z/x/y` -> CanvasRenderingContext2D
+    dstCtxByKey: new Map(),
+
+    currentZoom: 16,
+    Z_STORE, PAINT_ZOOM, FETCH_ZOOM_MIN
+  },
+
+  methods: {
+    /* ---------- Inicialización ---------- */
+    async initBoard() {
+      const res = await axios.get('/api/boards');
+      if (!res.data || res.data.length === 0) {
+        const created = await axios.post('/api/boards', {
+          name: 'Mundo', zoom: 16, palette: JSON.stringify(this.palette)
+        });
+        this.boardId = created.data.id;
+        this.trySetPalette(created.data.palette);
+      } else {
+        this.boardId = res.data[0].id;
+        this.trySetPalette(res.data[0].palette);
+      }
+    },
+    trySetPalette(p){
+      try { const a = typeof p === 'string' ? JSON.parse(p) : p; if (Array.isArray(a) && a.length) this.palette = a; } catch(e){}
+    },
+
+    initMap(){
+      // ⬇️ Max zoom 18 (no permite 19)
+      this.map = L.map('map', { center: [-12.0464, -77.0428], zoom: this.currentZoom, minZoom: 3, maxZoom: 18, zoomSnap: 1 });
+      this.osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OSM contributors',
+        maxZoom: 18 // Capa OSM también limitada a 18
+      }).addTo(this.map);
+
+      const self = this;
+      const CanvasGrid = L.GridLayer.extend({
+        createTile: function(coords){
+          const c = L.DomUtil.create('canvas', 'leaflet-tile');
+          c.width = TILE_SIZE; c.height = TILE_SIZE;
+          const ctx = c.getContext('2d');
+          // Mejora: no suavizar para que la forma se vea nítida
+          ctx.imageSmoothingEnabled = false;
+          const key = `${coords.z}/${coords.x}/${coords.y}`;
+          self.dstCtxByKey.set(key, ctx);
+          self.ensureSourceCoverage(coords); // asegura tiles fuente Z_STORE
+          self.drawDestTile(coords);         // pinta si hay datos
+          return c;
+        }
+      });
+      this.paintLayer = new CanvasGrid({ opacity: 0.95, updateWhenZoom: true, updateWhenIdle: true });
+      this.paintLayer.addTo(this.map);
+
+      this.map.on('click', this.onMapClick);
+
+      const refresh = this.debounce(() => {
+        this.currentZoom = this.map.getZoom();
+        // Asegura que no pase de 18 aunque el mouse siga haciendo wheel
+        if (this.currentZoom > 18) this.map.setZoom(18);
+        this.updateSourceCoverageForViewport();
+        this.redrawAllVisible();
+      }, 120);
+      this.map.on('zoomend moveend', refresh);
+    },
+
+    connectWS(){
+      const sock = new SockJS('/ws');
+      this.stompClient = Stomp.over(sock);
+      this.stompClient.debug = () => {};
+      this.stompClient.connect({}, () => {
+        this.updateSourceCoverageForViewport();
+      });
+    },
+
+    /* ---------- Pintar (POST) SIEMPRE en Z_STORE ---------- */
+    async onMapClick(e){
+      if (this.currentZoom < PAINT_ZOOM) {
+        alert(`Acércate al zoom ${PAINT_ZOOM} o más para pintar.`);
+        return;
+      }
+      if (this.boardId == null) return;
+
+      const { lat, lng } = e.latlng;
+      const xs = TileMath.lon2tileX(lng, Z_STORE);
+      const ys = TileMath.lat2tileY(lat, Z_STORE);
+      const px = TileMath.lon2xInTile(lng, Z_STORE);
+      const py = TileMath.lat2yInTile(lat, Z_STORE);
+
+      try {
+        await axios.post(`/api/boards/${this.boardId}/place`, {
+          z: Z_STORE, x: xs, y: ys, px, py, colorIdx: this.colorIdx, userId: 1
+        });
+        // Optimista
+        const skey = `${Z_STORE}/${xs}/${ys}`;
+        const list = this.srcTileCache.get(skey) || [];
+        list.push({px, py, colorIdx: this.colorIdx});
+        this.srcTileCache.set(skey, list);
+        this.redrawAllVisible();
+      } catch (err) {
+        console.error('Error al colocar pixel', err);
+        alert('No se pudo colocar el pixel (revisa backend y que exista userId=1).');
+      }
+    },
+
+    /* ---------- Cobertura de tiles fuente (Z_STORE) ---------- */
+    sourceTilesForDest(coords){
+      const z = coords.z, x = coords.x, y = coords.y;
+      if (z <= Z_STORE){
+        const k = Math.pow(2, Z_STORE - z);
+        const xsMin = x * k, xsMax = x * k + (k - 1);
+        const ysMin = y * k, ysMax = y * k + (k - 1);
+        const arr = [];
+        for (let xs = xsMin; xs <= xsMax; xs++){
+          for (let ys = ysMin; ys <= ysMax; ys++){
+            arr.push({xs, ys});
+          }
+        }
+        return arr;
+      } else {
+        const k = Math.pow(2, z - Z_STORE);
+        const xs = Math.floor(x / k);
+        const ys = Math.floor(y / k);
+        return [{xs, ys}];
+      }
+    },
+
+    ensureSourceCoverage(coords){
+      if (this.boardId == null) return;
+      if (coords.z < FETCH_ZOOM_MIN) return;
+      const srcs = this.sourceTilesForDest(coords);
+      for (const {xs, ys} of srcs){
+        const skey = `${Z_STORE}/${xs}/${ys}`;
+        if (!this.srcTileCache.has(skey)) {
+          this.fetchSourceTile(xs, ys);
+        }
+        this.ensureSourceWs(xs, ys);
+      }
+    },
+
+    async fetchSourceTile(xs, ys){
+      try {
+        const r = await axios.get(`/api/boards/${this.boardId}/tiles`, {
+          params: { z: Z_STORE, x: xs, y: ys }
+        });
+        const pixels = r.data && Array.isArray(r.data.pixels) ? r.data.pixels : [];
+        this.srcTileCache.set(`${Z_STORE}/${xs}/${ys}`, pixels);
+        this.redrawAllVisible();
+      } catch(e){ /* ignora fallos puntuales */ }
+    },
+
+    ensureSourceWs(xs, ys){
+      if (!this.stompClient || !this.stompClient.connected) return;
+      const key = `${Z_STORE}/${xs}/${ys}`;
+      if (this[`sub_${key}`]) return;
+      const topic = `/topic/boards/${this.boardId}/tiles/${Z_STORE}/${xs}/${ys}`;
+      this[`sub_${key}`] = this.stompClient.subscribe(topic, (msg) => {
+        try {
+          const d = JSON.parse(msg.body); // {px,py,colorIdx,userId}
+          const arr = this.srcTileCache.get(key) || [];
+          arr.push({px: d.px, py: d.py, colorIdx: d.colorIdx});
+          this.srcTileCache.set(key, arr);
+          this.redrawAllVisible();
+        } catch(e){}
+      });
+    },
+
+    updateSourceCoverageForViewport(){
+      if (!this.map || this.boardId == null) return;
+      const z = this.map.getZoom();
+      const b = this.map.getBounds();
+      const nw = b.getNorthWest(), se = b.getSouthEast();
+      const x1 = TileMath.lon2tileX(nw.lng, z), x2 = TileMath.lon2tileX(se.lng, z);
+      const y1 = TileMath.lat2tileY(nw.lat, z), y2 = TileMath.lat2tileY(se.lat, z);
+      const xmin = Math.min(x1,x2), xmax = Math.max(x1,x2);
+      const ymin = Math.min(y1,y2), ymax = Math.max(y1,y2);
+      for (let tx = xmin; tx <= xmax; tx++){
+        for (let ty = ymin; ty <= ymax; ty++){
+          this.ensureSourceCoverage({z, x: tx, y: ty});
+        }
+      }
+    },
+
+    /* ---------- Render destino (escala por zoom) ---------- */
+    drawDestTile(coords){
+      const keyDst = `${coords.z}/${coords.x}/${coords.y}`;
+      const ctx = this.dstCtxByKey.get(keyDst);
+      if (!ctx) return;
+      ctx.clearRect(0,0,TILE_SIZE,TILE_SIZE);
+      ctx.imageSmoothingEnabled = false; // refuerzo por si Leaflet reutiliza contexto
+
+      const z  = coords.z;
+      const x0 = coords.x * TILE_SIZE; // origen del tile destino en pix globales de z
+      const y0 = coords.y * TILE_SIZE;
+
+      const srcList = this.sourceTilesForDest(coords);
+      const scale = Math.pow(2, z - Z_STORE); // >1 al acercar, <1 al alejar
+
+      for (const {xs, ys} of srcList){
+        const pixels = this.srcTileCache.get(`${Z_STORE}/${xs}/${ys}`) || [];
+        if (!pixels.length) continue;
+
+        for (let i=0;i<pixels.length;i++){
+          const p = pixels[i];
+          // globales en Z_STORE
+          const GX_store = xs * TILE_SIZE + p.px;
+          const GY_store = ys * TILE_SIZE + p.py;
+          // globales en z
+          const GX = Math.floor(GX_store * scale);
+          const GY = Math.floor(GY_store * scale);
+          // posición dentro del tile destino
+          const px = GX - x0;
+          const py = GY - y0;
+
+          if (px >= 0 && px < TILE_SIZE && py >= 0 && py < TILE_SIZE) {
+            this.drawDot(ctx, px, py, p.colorIdx, z); // ⬅️ escala según z
+          }
+        }
+      }
+    },
+
+    drawDot(ctx, px, py, colorIdx, z){
+      // tamaño base en Z_STORE y escala por zoom (duplica por cada +1 zoom)
+      const raw = this.pixelBaseSize * Math.pow(2, z - this.Z_STORE);
+      const s = Math.max(1, Math.min(this.PIXEL_MAX, Math.round(raw)));
+      const half = Math.floor(s/2);
+      ctx.fillStyle = this.palette[colorIdx] || '#000';
+      ctx.fillRect(px - half, py - half, s, s);
+    },
+
+    redrawAllVisible(){
+      if (!this.map) return;
+      const z = this.map.getZoom();
+      const b = this.map.getBounds();
+      const nw = b.getNorthWest(), se = b.getSouthEast();
+      const x1 = TileMath.lon2tileX(nw.lng, z), x2 = TileMath.lon2tileX(se.lng, z);
+      const y1 = TileMath.lat2tileY(nw.lat, z), y2 = TileMath.lat2tileY(se.lat, z);
+      const xmin = Math.min(x1,x2), xmax = Math.max(x1,x2);
+      const ymin = Math.min(y1,y2), ymax = Math.max(y1,y2);
+      for (let tx = xmin; tx <= xmax; tx++){
+        for (let ty = ymin; ty <= ymax; ty++){
+          this.drawDestTile({z, x: tx, y: ty});
+        }
+      }
+    },
+
+    /* ---------- Utilitarios ---------- */
+    async createBoard(){
+      const created = await axios.post('/api/boards', {
+        name: 'NuevoBoard', zoom: 16, palette: JSON.stringify(this.palette)
+      });
+      this.boardId = created.data.id;
+      this.trySetPalette(created.data.palette);
+      this.updateSourceCoverageForViewport();
+      this.redrawAllVisible();
+    },
+
+    reloadTiles(){
+      this.updateSourceCoverageForViewport();
+      this.redrawAllVisible();
+    },
+
+    debounce(fn, ms){ let t; return (...a)=>{ clearTimeout(t); t=setTimeout(()=>fn(...a),ms); } }
+  },
+
+  async mounted(){
+    this.Z_STORE = Z_STORE;
+    this.PAINT_ZOOM = PAINT_ZOOM;
+    this.FETCH_ZOOM_MIN = FETCH_ZOOM_MIN;
+    this.PIXEL_MAX = PIXEL_MAX;
+
+    await this.initBoard();
+    this.initMap();
+    this.connectWS();
+    this.updateSourceCoverageForViewport();
+    this.redrawAllVisible();
+  }
+});
+</script>
+</body>
+</html>
